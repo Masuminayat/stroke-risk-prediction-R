@@ -1,0 +1,969 @@
+---
+title: "Stroke Risk Intelligence — An End-to-End Clinical ML Pipeline & Dashboard in R"
+date: "`r Sys.Date()`"
+output: html_document
+author: "Masum Abbas"
+runtime: shiny
+---
+
+# About This Analysis
+
+This report builds a complete predictive-analytics pipeline for stroke risk using the public
+`healthcare-dataset-stroke-data.csv` dataset (Kaggle / WHO-motivated). It goes beyond a single
+model: it runs a full statistical inference layer (hypothesis tests, effect sizes, odds ratios),
+trains and cross-validation-tunes five machine learning architectures, benchmarks two additional
+exploratory algorithms, evaluates everything with a wide battery of classification metrics plus
+calibration and DeLong significance testing, and deploys the strongest model behind a four-panel
+interactive `shinydashboard` system.
+
+> **Educational disclaimer:** This is a coursework / portfolio project built on a public dataset.
+> It is **not** a validated clinical tool and must never be used for real medical decisions.
+
+---
+
+# Task One: Import Data and Preprocessing
+
+```{r setup, message=FALSE, warning=FALSE}
+# --- Ensure a CRAN mirror is set (needed when knitting non-interactively) ---
+if (length(getOption("repos")) == 0 || getOption("repos")["CRAN"] == "@CRAN@") {
+  options(repos = c(CRAN = "https://cran.rstudio.com"))
+}
+
+# --- Auto-install and load every package this report needs ---
+required_packages <- c(
+  "tidyverse", "tidymodels", "xgboost", "randomForest", "e1071", "rpart",
+  "glmnet", "shiny", "shinydashboard", "DT", "plotly", "pROC", "broom"
+)
+missing_packages <- required_packages[!(required_packages %in% installed.packages()[, "Package"])]
+if (length(missing_packages) > 0) {
+  install.packages(missing_packages, dependencies = TRUE)
+}
+invisible(lapply(required_packages, library, character.only = TRUE))
+
+cat("NOTE: hyperparameter tuning of 4 model families across 5-fold CV runs later in this",
+    "document. On a typical laptop this can take a few minutes — that is expected.\n")
+
+# --- Dynamic Safe Path Loader ---
+if (file.exists("healthcare-dataset-stroke-data.csv")) {
+  stroke_data <- read.csv("healthcare-dataset-stroke-data.csv", na.strings = c("N/A", "NA", ""))
+} else {
+  stroke_data <- read.csv("Build-deploy-stroke-prediction-model-R/healthcare-dataset-stroke-data.csv",
+                           na.strings = c("N/A", "NA", ""))
+}
+
+# --- Initial Data Cleaning and Type Casting ---
+stroke_clean <- stroke_data %>%
+  select(-id) %>%
+  mutate(
+    gender = as.factor(gender),
+    hypertension = as.factor(hypertension),
+    heart_disease = as.factor(heart_disease),
+    ever_married = as.factor(ever_married),
+    work_type = as.factor(work_type),
+    Residence_type = as.factor(Residence_type),
+    smoking_status = as.factor(smoking_status),
+    stroke = factor(stroke, levels = c("1", "0"))   # "1" = event / positive class
+  )
+
+glimpse(stroke_clean)
+```
+
+---
+
+# Task Two: Advanced Exploratory & Statistical Analysis
+
+```{r eda, message=FALSE, warning=FALSE}
+# --- Class balance ---
+cat("\n--- Target Class Balance ---\n")
+stroke_clean %>%
+  count(stroke) %>%
+  mutate(percentage = round(n / sum(n) * 100, 2)) %>%
+  print()
+
+# --- Missingness ---
+cat("\n--- Missing Value Counts ---\n")
+print(colSums(is.na(stroke_clean)))
+
+# --- Continuous variable summary ---
+cat("\n--- Numeric Variable Summary ---\n")
+stroke_clean %>% select(age, avg_glucose_level, bmi) %>% summary() %>% print()
+
+# --- Correlation matrix (numeric predictors + stroke) ---
+cat("\n--- Correlation Matrix (numeric predictors vs. stroke) ---\n")
+numeric_for_cor <- stroke_clean %>%
+  mutate(stroke_numeric = as.numeric(as.character(stroke))) %>%
+  select(age, avg_glucose_level, bmi, stroke_numeric)
+cor_matrix <- cor(numeric_for_cor, use = "pairwise.complete.obs")
+print(round(cor_matrix, 3))
+
+# --- Chi-square tests + Cramer's V for every categorical predictor ---
+categorical_vars <- c("gender", "hypertension", "heart_disease", "ever_married",
+                       "work_type", "Residence_type", "smoking_status")
+
+chi_sq_results <- map_dfr(categorical_vars, function(v) {
+  tbl <- table(stroke_clean[[v]], stroke_clean$stroke)
+  test <- suppressWarnings(chisq.test(tbl))
+  n <- sum(tbl)
+  k <- min(dim(tbl))
+  cramers_v <- sqrt(unname(test$statistic) / (n * (k - 1)))
+  tibble(
+    Variable = v,
+    Chi_Sq = round(unname(test$statistic), 3),
+    df = unname(test$parameter),
+    p_value = signif(test$p.value, 4),
+    Cramers_V = round(cramers_v, 3)
+  )
+})
+cat("\n--- Chi-Square Tests: Categorical Predictors vs. Stroke ---\n")
+print(chi_sq_results)
+
+# --- T-tests + Cohen's d for every continuous predictor ---
+continuous_vars <- c("age", "avg_glucose_level", "bmi")
+
+t_test_results <- map_dfr(continuous_vars, function(v) {
+  grp1 <- stroke_clean[[v]][stroke_clean$stroke == "1"]
+  grp0 <- stroke_clean[[v]][stroke_clean$stroke == "0"]
+  test <- t.test(grp1, grp0)
+  pooled_sd <- sqrt(((length(grp1) - 1) * var(grp1, na.rm = TRUE) +
+                      (length(grp0) - 1) * var(grp0, na.rm = TRUE)) /
+                     (length(grp1) + length(grp0) - 2))
+  cohens_d <- (mean(grp1, na.rm = TRUE) - mean(grp0, na.rm = TRUE)) / pooled_sd
+  tibble(
+    Variable = v,
+    Stroke_Mean = round(mean(grp1, na.rm = TRUE), 2),
+    NoStroke_Mean = round(mean(grp0, na.rm = TRUE), 2),
+    t_stat = round(unname(test$statistic), 3),
+    p_value = signif(test$p.value, 4),
+    Cohens_d = round(cohens_d, 3)
+  )
+})
+cat("\n--- Welch T-Tests: Continuous Predictors by Stroke Status ---\n")
+print(t_test_results)
+
+# --- Univariate logistic regression odds ratios (95% CI) for every predictor ---
+all_predictor_vars <- c(categorical_vars, continuous_vars)
+
+univariate_or <- map_dfr(all_predictor_vars, function(v) {
+  model_data <- stroke_clean %>% mutate(stroke_bin = ifelse(stroke == "1", 1, 0))
+  f <- as.formula(paste("stroke_bin ~", v))
+  m <- glm(f, data = model_data, family = binomial)
+  broom::tidy(m, exponentiate = TRUE, conf.int = TRUE) %>%
+    filter(term != "(Intercept)") %>%
+    mutate(Variable = v) %>%
+    select(Variable, Level = term, Odds_Ratio = estimate,
+           CI_Lower = conf.low, CI_Upper = conf.high, p_value = p.value)
+})
+cat("\n--- Univariate Odds Ratios (95% CI) ---\n")
+print(univariate_or)
+```
+
+---
+
+# Task Three: Build and Tune Five Prediction Model Architectures
+
+```{r modeling, message=FALSE, warning=FALSE}
+# --- Stratified train/test split ---
+set.seed(42)
+stroke_split <- initial_split(stroke_clean, prop = 0.80, strata = stroke)
+stroke_train <- training(stroke_split)
+stroke_test  <- testing(stroke_split)
+
+# --- 5-fold stratified cross-validation ---
+set.seed(42)
+cv_folds <- vfold_cv(stroke_train, v = 5, strata = stroke)
+
+# --- Shared preprocessing recipe ---
+stroke_recipe <- recipe(stroke ~ ., data = stroke_train) %>%
+  step_impute_knn(bmi, neighbors = 5) %>%
+  step_dummy(all_nominal_predictors(), -all_outcomes()) %>%
+  step_zv(all_predictors()) %>%
+  step_normalize(all_numeric_predictors())
+
+full_metric_set <- metric_set(roc_auc, pr_auc, accuracy, sensitivity, specificity,
+                               precision, f_meas, bal_accuracy, mcc)
+
+## 1. Logistic Regression (baseline, unregularized) ------------------------
+lr_spec <- logistic_reg() %>% set_engine("glm") %>% set_mode("classification")
+lr_wf   <- workflow() %>% add_recipe(stroke_recipe) %>% add_model(lr_spec)
+lr_fit  <- lr_wf %>% fit(data = stroke_train)
+
+## 2. Elastic Net Logistic Regression (tuned penalty + mixture) ------------
+glmnet_spec <- logistic_reg(penalty = tune(), mixture = tune()) %>%
+  set_engine("glmnet") %>% set_mode("classification")
+glmnet_wf   <- workflow() %>% add_recipe(stroke_recipe) %>% add_model(glmnet_spec)
+glmnet_grid <- grid_regular(penalty(), mixture(), levels = 4)
+set.seed(42)
+glmnet_tuned <- tune_grid(glmnet_wf, resamples = cv_folds, grid = glmnet_grid,
+                           metrics = full_metric_set, control = control_grid(save_pred = FALSE))
+glmnet_best     <- select_best(glmnet_tuned, metric = "roc_auc")
+glmnet_final_wf <- finalize_workflow(glmnet_wf, glmnet_best)
+glmnet_fit      <- glmnet_final_wf %>% fit(data = stroke_train)
+
+## 3. Decision Tree (tuned complexity, depth, min_n) ------------------------
+dt_spec <- decision_tree(cost_complexity = tune(), tree_depth = tune(), min_n = tune()) %>%
+  set_engine("rpart") %>% set_mode("classification")
+dt_wf   <- workflow() %>% add_recipe(stroke_recipe) %>% add_model(dt_spec)
+dt_grid <- grid_regular(cost_complexity(), tree_depth(), min_n(), levels = 3)
+set.seed(42)
+dt_tuned <- tune_grid(dt_wf, resamples = cv_folds, grid = dt_grid,
+                       metrics = full_metric_set, control = control_grid(save_pred = FALSE))
+dt_best     <- select_best(dt_tuned, metric = "roc_auc")
+dt_final_wf <- finalize_workflow(dt_wf, dt_best)
+dt_fit      <- dt_final_wf %>% fit(data = stroke_train)
+
+## 4. Random Forest (tuned mtry, min_n) --------------------------------------
+rf_spec <- rand_forest(trees = 300, mtry = tune(), min_n = tune()) %>%
+  set_engine("randomForest") %>% set_mode("classification")
+rf_wf   <- workflow() %>% add_recipe(stroke_recipe) %>% add_model(rf_spec)
+rf_grid <- grid_regular(mtry(range = c(2, 8)), min_n(range = c(2, 10)), levels = 3)
+set.seed(42)
+rf_tuned <- tune_grid(rf_wf, resamples = cv_folds, grid = rf_grid,
+                       metrics = full_metric_set, control = control_grid(save_pred = FALSE))
+rf_best     <- select_best(rf_tuned, metric = "roc_auc")
+rf_final_wf <- finalize_workflow(rf_wf, rf_best)
+rf_fit      <- rf_final_wf %>% fit(data = stroke_train)
+
+## 5. XGBoost (tuned depth, learning rate, mtry) -----------------------------
+xgb_spec <- boost_tree(trees = 300, tree_depth = tune(), learn_rate = tune(), mtry = tune()) %>%
+  set_engine("xgboost") %>% set_mode("classification")
+xgb_wf   <- workflow() %>% add_recipe(stroke_recipe) %>% add_model(xgb_spec)
+xgb_grid <- grid_regular(tree_depth(range = c(2, 6)), learn_rate(range = c(-3, -1)),
+                          mtry(range = c(2, 8)), levels = 3)
+set.seed(42)
+xgb_tuned <- tune_grid(xgb_wf, resamples = cv_folds, grid = xgb_grid,
+                        metrics = full_metric_set, control = control_grid(save_pred = FALSE))
+xgb_best     <- select_best(xgb_tuned, metric = "roc_auc")
+xgb_final_wf <- finalize_workflow(xgb_wf, xgb_best)
+xgb_fit      <- xgb_final_wf %>% fit(data = stroke_train)
+
+model_list <- list(
+  "Logistic Regression" = lr_fit,
+  "Elastic Net (glmnet)" = glmnet_fit,
+  "Decision Tree" = dt_fit,
+  "Random Forest" = rf_fit,
+  "XGBoost" = xgb_fit
+)
+
+## Supplementary exploratory models (SVM + Naive Bayes) ---------------------
+# Trained directly on the baked (imputed/dummied/normalized) data for comparison
+# purposes only — not eligible for live deployment in the dashboard.
+prepped_recipe <- prep(stroke_recipe)
+train_baked <- bake(prepped_recipe, new_data = NULL)
+test_baked  <- bake(prepped_recipe, new_data = stroke_test)
+
+set.seed(42)
+svm_fit <- e1071::svm(stroke ~ ., data = train_baked, kernel = "radial",
+                       probability = TRUE, cost = 1)
+nb_fit  <- e1071::naiveBayes(stroke ~ ., data = train_baked)
+
+cat("All five tuned architectures plus 2 exploratory models trained successfully.\n")
+```
+
+---
+
+# Task Four: Model Evaluation, Statistical Comparison, and Diagnostics
+
+```{r evaluation, message=FALSE, warning=FALSE}
+get_preds <- function(fit, data) {
+  predict(fit, data, type = "prob") %>%
+    bind_cols(predict(fit, data, type = "class")) %>%
+    bind_cols(data %>% select(stroke))
+}
+
+preds_list <- map(model_list, get_preds, data = stroke_test)
+
+metrics_list <- imap_dfr(preds_list, function(preds, name) {
+  m <- full_metric_set(preds, truth = stroke, estimate = .pred_class, .pred_1)
+  b <- yardstick::brier_class(preds, truth = stroke, .pred_1)
+  bind_rows(m, b) %>%
+    select(.metric, .estimate) %>%
+    mutate(Model = name) %>%
+    pivot_wider(names_from = .metric, values_from = .estimate)
+})
+
+# --- Supplementary model metrics (manual, since they bypass tidymodels) ----
+svm_pred_class <- predict(svm_fit, test_baked)
+svm_pred_prob  <- attr(predict(svm_fit, test_baked, probability = TRUE), "probabilities")[, "1"]
+nb_pred_class  <- predict(nb_fit, test_baked)
+nb_pred_prob   <- predict(nb_fit, test_baked, type = "raw")[, "1"]
+
+compute_manual_metrics <- function(truth, pred_class, pred_prob, model_name) {
+  cm <- table(Predicted = pred_class, Actual = truth)
+  TP <- if (all(c("1") %in% rownames(cm), c("1") %in% colnames(cm))) cm["1", "1"] else 0
+  TN <- if (all(c("0") %in% rownames(cm), c("0") %in% colnames(cm))) cm["0", "0"] else 0
+  FP <- if (all(c("1") %in% rownames(cm), c("0") %in% colnames(cm))) cm["1", "0"] else 0
+  FN <- if (all(c("0") %in% rownames(cm), c("1") %in% colnames(cm))) cm["0", "1"] else 0
+  acc  <- (TP + TN) / sum(cm)
+  sens <- TP / (TP + FN)
+  spec <- TN / (TN + FP)
+  auc_val <- as.numeric(pROC::auc(pROC::roc(response = truth, predictor = pred_prob,
+                                             levels = c("0", "1"), direction = "<", quiet = TRUE)))
+  tibble(Model = model_name, accuracy = acc, sensitivity = sens, specificity = spec, roc_auc = auc_val)
+}
+
+svm_metrics <- compute_manual_metrics(test_baked$stroke, svm_pred_class, svm_pred_prob, "SVM (Radial Kernel)*")
+nb_metrics  <- compute_manual_metrics(test_baked$stroke, nb_pred_class, nb_pred_prob, "Naive Bayes*")
+
+model_comparison <- bind_rows(metrics_list, svm_metrics, nb_metrics)
+cat("\n--- Full Model Comparison (* = exploratory, not deployable) ---\n")
+print(model_comparison)
+
+# --- ROC curve data for all deployable models ---
+roc_curve_data <- imap_dfr(preds_list, function(preds, name) {
+  roc_curve(preds, truth = stroke, .pred_1) %>% mutate(Model = name)
+})
+
+# --- Calibration curve data ---
+calibration_all <- imap_dfr(preds_list, function(preds, name) {
+  preds %>%
+    mutate(stroke_num = ifelse(stroke == "1", 1, 0), prob_bin = ntile(.pred_1, 10)) %>%
+    group_by(prob_bin) %>%
+    summarise(mean_predicted = mean(.pred_1), observed_rate = mean(stroke_num), n = n(), .groups = "drop") %>%
+    mutate(Model = name)
+})
+
+# --- Confusion matrices ---
+conf_mats <- map(preds_list, ~ conf_mat(.x, truth = stroke, estimate = .pred_class))
+
+# --- Bootstrap 95% CI for AUC + DeLong significance test between top 2 models ---
+roc_objects <- map(preds_list, function(preds) {
+  pROC::roc(response = preds$stroke, predictor = preds$.pred_1,
+            levels = c("0", "1"), direction = "<", quiet = TRUE)
+})
+
+auc_ci_table <- imap_dfr(roc_objects, function(r, name) {
+  ci_vals <- as.numeric(pROC::ci.auc(r))
+  tibble(Model = name, AUC = round(ci_vals[2], 4),
+         CI_Lower = round(ci_vals[1], 4), CI_Upper = round(ci_vals[3], 4))
+})
+cat("\n--- AUC with 95% Bootstrap Confidence Intervals ---\n")
+print(auc_ci_table)
+
+top2 <- metrics_list %>% arrange(desc(roc_auc)) %>% slice(1:2) %>% pull(Model)
+delong_test <- tryCatch(
+  pROC::roc.test(roc_objects[[top2[1]]], roc_objects[[top2[2]]]),
+  error = function(e) NULL
+)
+cat("\n--- DeLong Test:", top2[1], "vs.", top2[2], "---\n")
+if (!is.null(delong_test)) print(delong_test) else cat("DeLong test unavailable.\n")
+
+# --- Variable importance (Random Forest & XGBoost) ---
+# Variable importance using each engine's own built-in importance function
+# (avoids an extra package dependency — randomForest and xgboost already compute this internally)
+vi_rf <- tryCatch({
+  imp_mat <- randomForest::importance(extract_fit_engine(rf_fit))
+  tibble(Variable = rownames(imp_mat), Importance = imp_mat[, "MeanDecreaseGini"]) %>%
+    arrange(desc(Importance))
+}, error = function(e) NULL)
+
+vi_xgb <- tryCatch({
+  imp_df <- xgboost::xgb.importance(model = extract_fit_engine(xgb_fit))
+  tibble(Variable = imp_df$Feature, Importance = imp_df$Gain) %>%
+    arrange(desc(Importance))
+}, error = function(e) NULL)
+
+# --- Select the strongest deployable model by test-set ROC AUC ---
+best_model_name  <- metrics_list %>% arrange(desc(roc_auc)) %>% slice(1) %>% pull(Model)
+final_stroke_model <- model_list[[best_model_name]]
+cat("\nSelected deployment model:", best_model_name, "\n")
+
+# --- Data-driven risk stratification thresholds (quartiles of test predictions) ---
+test_scored <- preds_list[[best_model_name]]
+risk_thresholds <- quantile(test_scored$.pred_1, probs = c(0.50, 0.75, 0.90), na.rm = TRUE)
+
+classify_risk <- function(p) {
+  if (p >= risk_thresholds[3]) return("Critical")
+  if (p >= risk_thresholds[2]) return("High")
+  if (p >= risk_thresholds[1]) return("Moderate")
+  return("Low")
+}
+
+pop_stats <- stroke_clean %>%
+  summarise(
+    age_mean = mean(age, na.rm = TRUE), age_sd = sd(age, na.rm = TRUE),
+    gluc_mean = mean(avg_glucose_level, na.rm = TRUE), gluc_sd = sd(avg_glucose_level, na.rm = TRUE),
+    bmi_mean = mean(bmi, na.rm = TRUE), bmi_sd = sd(bmi, na.rm = TRUE)
+  )
+```
+
+---
+
+# Task Five: Deploy — Multi-Panel Clinical Analytics Dashboard
+
+```{r deploy, message=FALSE, warning=FALSE}
+dashboard_css <- "
+  @import url('https://fonts.googleapis.com/css2?family=Sora:wght@400;500;600;700;800&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;700&display=swap');
+
+  :root {
+    --bg-0: #06080f; --bg-1: #0c1019; --bg-2: #121826; --bg-3: #182236;
+    --border-c: rgba(255,255,255,0.08); --border-hover: rgba(99,140,255,0.35);
+    --text-hi: #f4f7fc; --text-mid: #aab4c9; --text-dim: #6b7686;
+    --accent-1: #6366f1; --accent-2: #22d3ee; --accent-glow: rgba(99,102,241,0.45);
+    --danger: #f43f5e; --warn: #fbbf24; --ok: #22c55e; --info: #38bdf8;
+  }
+
+  * { scrollbar-width: thin; scrollbar-color: #2a3550 transparent; }
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-thumb { background: #2a3550; border-radius: 8px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+
+  body, .content-wrapper, .right-side {
+    background:
+      radial-gradient(1100px 500px at 15% -5%, rgba(99,102,241,0.14), transparent 60%),
+      radial-gradient(900px 500px at 100% 0%, rgba(34,211,238,0.10), transparent 55%),
+      var(--bg-0) !important;
+    color: var(--text-hi) !important;
+    font-family: 'Inter', -apple-system, sans-serif;
+  }
+
+  h1, h2, h3, h4, .box-title, .main-header .logo, .tile-val { font-family: 'Sora', 'Inter', sans-serif; }
+
+  /* ---------- Header ---------- */
+  .main-header { border-bottom: 1px solid var(--border-c); }
+  .main-header .navbar { background: rgba(9,12,20,0.85) !important; backdrop-filter: blur(14px); }
+  .main-header .logo {
+    background: rgba(9,12,20,0.9) !important; color: var(--text-hi) !important; font-weight: 700;
+    border-bottom: 1px solid var(--border-c); letter-spacing: 0.3px; display: flex; align-items: center;
+  }
+  .main-header .logo .logo-badge {
+    display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 9px;
+    background: linear-gradient(135deg, var(--accent-1), var(--accent-2));
+    box-shadow: 0 0 10px var(--accent-glow); animation: pulse-dot 2.4s ease-in-out infinite;
+  }
+  @keyframes pulse-dot { 0%,100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.55; transform: scale(1.3); } }
+  .navbar-static-top { background: transparent !important; }
+  .navbar .sidebar-toggle { color: var(--text-mid) !important; }
+
+  /* ---------- Sidebar ---------- */
+  .main-sidebar, .left-side {
+    background: linear-gradient(180deg, var(--bg-1) 0%, var(--bg-0) 100%) !important;
+    border-right: 1px solid var(--border-c);
+  }
+  .sidebar-menu > li > a {
+    color: var(--text-mid) !important; font-weight: 500; margin: 3px 10px; border-radius: 10px !important;
+    transition: all 0.2s ease; border-left: 3px solid transparent !important;
+  }
+  .sidebar-menu > li > a:hover {
+    background: rgba(99,102,241,0.10) !important; color: var(--text-hi) !important; transform: translateX(2px);
+  }
+  .sidebar-menu > li.active > a {
+    background: linear-gradient(90deg, rgba(99,102,241,0.22), rgba(34,211,238,0.06)) !important;
+    color: #ffffff !important; border-left: 3px solid var(--accent-2) !important; font-weight: 600;
+  }
+  .sidebar-menu > li > a > .fa, .sidebar-menu > li > a > i { width: 22px; }
+
+  /* ---------- Hero KPI strip ---------- */
+  .hero-strip {
+    display: flex; flex-wrap: wrap; gap: 14px; padding: 18px 4px 22px 4px; margin-bottom: 6px;
+    animation: fade-up 0.6s ease both;
+  }
+  .hero-card {
+    flex: 1 1 200px; background: linear-gradient(160deg, rgba(255,255,255,0.045), rgba(255,255,255,0.015));
+    border: 1px solid var(--border-c); border-radius: 16px; padding: 16px 18px; position: relative; overflow: hidden;
+    backdrop-filter: blur(10px); transition: transform 0.25s ease, border-color 0.25s ease;
+  }
+  .hero-card:hover { transform: translateY(-3px); border-color: var(--border-hover); }
+  .hero-card::before {
+    content: ''; position: absolute; inset: 0; border-radius: 16px; padding: 1px;
+    background: linear-gradient(135deg, rgba(99,102,241,0.35), transparent 45%);
+    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor; mask-composite: exclude; pointer-events: none;
+  }
+  .hero-icon { font-size: 15px; color: var(--accent-2); margin-bottom: 8px; opacity: 0.9; }
+  .hero-label { font-size: 10.5px; font-weight: 700; color: var(--text-dim); letter-spacing: 1.4px; text-transform: uppercase; }
+  .hero-value { font-size: 26px; font-weight: 800; color: var(--text-hi); margin-top: 4px; font-family: 'Sora', sans-serif; }
+  .hero-sub { font-size: 11.5px; color: var(--text-dim); margin-top: 2px; }
+
+  /* ---------- Boxes / cards ---------- */
+  .box {
+    background: linear-gradient(160deg, var(--bg-2) 0%, var(--bg-1) 100%) !important;
+    border: 1px solid var(--border-c) !important; border-radius: 16px !important;
+    box-shadow: 0 8px 24px -12px rgba(0,0,0,0.55) !important;
+    animation: fade-up 0.5s ease both; transition: border-color 0.25s ease, transform 0.2s ease;
+  }
+  .box:hover { border-color: var(--border-hover); }
+  .box-header { color: var(--text-hi) !important; font-weight: 600; border-bottom: 1px solid var(--border-c); padding-bottom: 12px; }
+  .box-header .box-title { letter-spacing: 0.2px; }
+  .box-header::before { content: '▍'; color: var(--accent-1); margin-right: 6px; font-size: 13px; }
+  .box.box-solid.box-primary > .box-header { background: transparent !important; }
+  .box.box-solid.box-primary { border-top: none !important; }
+  @keyframes fade-up { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+
+  /* ---------- Inputs ---------- */
+  .form-control, .selectize-input {
+    background-color: rgba(255,255,255,0.03) !important; color: var(--text-hi) !important;
+    border: 1px solid var(--border-c) !important; border-radius: 9px; transition: border-color 0.2s ease;
+  }
+  .form-control:focus, .selectize-input.focus { border-color: var(--accent-1) !important; box-shadow: 0 0 0 3px var(--accent-glow) !important; }
+  .selectize-dropdown, .selectize-dropdown-content { background-color: var(--bg-2) !important; color: var(--text-hi) !important; }
+  label { color: var(--text-mid) !important; font-weight: 600; font-size: 12.5px; letter-spacing: 0.3px; text-transform: uppercase; }
+
+  .btn-trigger {
+    background: linear-gradient(135deg, var(--accent-1), #4338ca 60%, var(--accent-2)) !important;
+    background-size: 200% auto; color: #ffffff !important; border: none !important; border-radius: 10px;
+    font-weight: 700; letter-spacing: 0.4px; height: 44px; width: 100%; margin-top: 14px;
+    box-shadow: 0 8px 20px -6px var(--accent-glow); transition: background-position 0.4s ease, transform 0.15s ease;
+  }
+  .btn-trigger:hover { background-position: right center; transform: translateY(-1px); color: #fff !important; }
+  .btn-trigger:active { transform: translateY(0); }
+
+  /* ---------- Metric tiles (Risk Calculator) ---------- */
+  .metric-tile {
+    background: linear-gradient(160deg, rgba(255,255,255,0.05), rgba(255,255,255,0.015));
+    border: 1px solid var(--border-c); border-radius: 16px; padding: 22px 16px; text-align: center;
+    margin-bottom: 15px; backdrop-filter: blur(10px); transition: transform 0.25s ease;
+  }
+  .metric-tile:hover { transform: translateY(-2px); }
+  .tile-label { font-size: 11px; font-weight: 700; color: var(--text-dim); letter-spacing: 1.4px; text-transform: uppercase; }
+  .tile-val { font-size: 32px; font-weight: 800; margin-top: 8px; }
+  .tile-critical { border-top: 3px solid var(--danger); } .tile-critical .tile-val { color: var(--danger); text-shadow: 0 0 18px rgba(244,63,94,0.35); }
+  .tile-high { border-top: 3px solid #fb7185; } .tile-high .tile-val { color: #fb7185; }
+  .tile-moderate { border-top: 3px solid var(--warn); } .tile-moderate .tile-val { color: var(--warn); }
+  .tile-low { border-top: 3px solid var(--ok); } .tile-low .tile-val { color: var(--ok); text-shadow: 0 0 18px rgba(34,197,94,0.3); }
+
+  /* ---------- Tables ---------- */
+  table.dataTable { color: var(--text-mid) !important; background-color: transparent !important; }
+  table.dataTable tbody tr { background-color: transparent !important; }
+  table.dataTable tbody tr:hover { background-color: rgba(99,102,241,0.07) !important; }
+  table.dataTable thead th {
+    color: var(--text-dim) !important; border-bottom: 1px solid var(--border-c) !important;
+    font-size: 11px; letter-spacing: 0.8px; text-transform: uppercase; font-weight: 700;
+  }
+  table.dataTable tbody td { border-top: 1px solid rgba(255,255,255,0.04) !important; }
+  .dataTables_wrapper .dataTables_filter input, .dataTables_wrapper .dataTables_length select {
+    background-color: rgba(255,255,255,0.03); color: var(--text-hi); border: 1px solid var(--border-c); border-radius: 6px;
+  }
+  .dataTables_info, .dataTables_paginate { color: var(--text-dim) !important; }
+  .paginate_button { color: var(--text-mid) !important; }
+
+  .disclaimer-box {
+    background: rgba(251,191,36,0.08); border: 1px solid rgba(251,191,36,0.35); border-radius: 12px;
+    padding: 12px 18px; color: #fde3a1; font-size: 12.5px; margin-bottom: 18px; display: flex; align-items: center; gap: 10px;
+  }
+  .disclaimer-box::before { content: '⚠'; font-size: 15px; }
+
+  ::placeholder { color: var(--text-dim) !important; }
+"
+
+dark_ggplot_theme <- function(p) {
+  p + theme_minimal(base_family = "sans") +
+    theme(
+      panel.background = element_rect(fill = "#0c1019", color = NA),
+      plot.background  = element_rect(fill = "#0c1019", color = NA),
+      text = element_text(color = "#f4f7fc"),
+      axis.text = element_text(color = "#aab4c9"),
+      axis.title = element_text(color = "#aab4c9", face = "bold", size = 10),
+      legend.text = element_text(color = "#f4f7fc"),
+      legend.title = element_text(color = "#f4f7fc"),
+      legend.background = element_rect(fill = "#0c1019"),
+      legend.key = element_rect(fill = "#0c1019", color = NA),
+      panel.grid = element_line(color = "#1a2236", linewidth = 0.3),
+      plot.title = element_text(color = "#f4f7fc", face = "bold")
+    )
+}
+
+plotly_dark_layout <- function(p) {
+  plotly::layout(p, paper_bgcolor = "#0c1019", plot_bgcolor = "#0c1019",
+                  font = list(color = "#f4f7fc", family = "Inter, sans-serif"),
+                  legend = list(bgcolor = "rgba(0,0,0,0)"),
+                  margin = list(t = 30))
+}
+
+## ---- Precomputed values for the hero KPI strip (static, shown on every tab) ----
+hero_total_n      <- format(nrow(stroke_clean), big.mark = ",")
+hero_stroke_rate  <- round(mean(stroke_clean$stroke == "1") * 100, 1)
+hero_best_auc     <- model_comparison %>% filter(Model == best_model_name) %>% pull(roc_auc) %>% round(3)
+hero_models_n     <- length(model_list) + 2
+
+ui <- dashboardPage(
+  skin = "black",
+  dashboardHeader(
+    title = tags$span(tags$span(class = "logo-badge"), "Stroke Risk Intelligence"),
+    titleWidth = 300
+  ),
+  dashboardSidebar(
+    width = 300,
+    sidebarMenu(
+      id = "tabs",
+      menuItem("Risk Calculator", tabName = "risk_calc", icon = icon("heart-pulse")),
+      menuItem("Population Explorer", tabName = "population", icon = icon("chart-bar")),
+      menuItem("Model Performance", tabName = "performance", icon = icon("chart-line")),
+      menuItem("Statistical Insights", tabName = "stats", icon = icon("flask"))
+    )
+  ),
+  dashboardBody(
+    tags$head(tags$style(HTML(dashboard_css))),
+
+    ## ---- Persistent hero banner (visible across all tabs) ----------------
+    div(class = "hero-strip",
+      div(class = "hero-card",
+          div(class = "hero-icon", icon("users")),
+          div(class = "hero-label", "Patient Records"),
+          div(class = "hero-value", hero_total_n),
+          div(class = "hero-sub", "in training cohort")),
+      div(class = "hero-card",
+          div(class = "hero-icon", icon("triangle-exclamation")),
+          div(class = "hero-label", "Observed Stroke Rate"),
+          div(class = "hero-value", paste0(hero_stroke_rate, "%")),
+          div(class = "hero-sub", "severe class imbalance")),
+      div(class = "hero-card",
+          div(class = "hero-icon", icon("robot")),
+          div(class = "hero-label", "Architectures Benchmarked"),
+          div(class = "hero-value", hero_models_n),
+          div(class = "hero-sub", "5 tuned + 2 exploratory")),
+      div(class = "hero-card",
+          div(class = "hero-icon", icon("trophy")),
+          div(class = "hero-label", "Best Model — ROC AUC"),
+          div(class = "hero-value", hero_best_auc),
+          div(class = "hero-sub", best_model_name))
+    ),
+
+    tabItems(
+
+      ## ---- TAB 1: Risk Calculator -----------------------------------------
+      tabItem(
+        tabName = "risk_calc",
+        div(class = "disclaimer-box",
+            "Educational demonstration only, trained on a public dataset — not a certified diagnostic tool."),
+        fluidRow(
+          column(width = 4,
+            box(width = 12, title = tagList(icon("user-doctor"), "Patient Demographics & Vitals"), status = "primary", solidHeader = TRUE,
+                fluidRow(
+                  column(6, selectInput("gender", "Gender", choices = levels(stroke_clean$gender))),
+                  column(6, numericInput("age", "Age", value = 50, min = 1, max = 120))
+                ),
+                fluidRow(
+                  column(6, selectInput("hypertension", "Hypertension", choices = c("No" = "0", "Yes" = "1"))),
+                  column(6, selectInput("heart_disease", "Cardiac History", choices = c("No" = "0", "Yes" = "1")))
+                ),
+                fluidRow(
+                  column(6, selectInput("ever_married", "Ever Married", choices = levels(stroke_clean$ever_married))),
+                  column(6, selectInput("work_type", "Employment", choices = levels(stroke_clean$work_type)))
+                ),
+                fluidRow(
+                  column(6, selectInput("Residence_type", "Residence", choices = levels(stroke_clean$Residence_type))),
+                  column(6, selectInput("smoking_status", "Tobacco Use", choices = levels(stroke_clean$smoking_status)))
+                ),
+                fluidRow(
+                  column(6, numericInput("avg_glucose_level", "Glucose (mg/dL)", value = 100, min = 40, max = 300)),
+                  column(6, numericInput("bmi", "BMI", value = 25, min = 10, max = 70))
+                ),
+                actionButton("predict_btn", "RUN RISK ASSESSMENT", class = "btn-trigger")
+            )
+          ),
+          column(width = 8,
+            fluidRow(
+              column(4, uiOutput("risk_badge")),
+              column(4, div(class = "metric-tile tile-high",
+                             div(class = "tile-label", icon("percent"), " Stroke Probability"),
+                             div(class = "tile-val", uiOutput("stroke_text")))),
+              column(4, div(class = "metric-tile tile-low",
+                             div(class = "tile-label", icon("chart-simple"), " Percentile vs. Cohort"),
+                             div(class = "tile-val", uiOutput("percentile_text"))))
+            ),
+            box(width = 6, title = tagList(icon("radar"), "Risk Factor Profile"), status = "primary", solidHeader = TRUE,
+                plotly::plotlyOutput("radar_plot", height = "270px")),
+            box(width = 6, title = tagList(icon("ruler-combined"), "Standardized Z-Scores vs. Population"), status = "primary", solidHeader = TRUE,
+                DT::dataTableOutput("zscore_table"))
+          )
+        )
+      ),
+
+      ## ---- TAB 2: Population Explorer --------------------------------------
+      tabItem(
+        tabName = "population",
+        fluidRow(
+          box(width = 3, title = tagList(icon("sliders"), "Filters"), status = "primary", solidHeader = TRUE,
+              selectInput("pop_var", "Variable to Explore",
+                          choices = c("Age" = "age", "Avg Glucose Level" = "avg_glucose_level", "BMI" = "bmi")),
+              selectInput("pop_gender_filter", "Gender Filter",
+                          choices = c("All", levels(stroke_clean$gender)), selected = "All"),
+              selectInput("pop_work_filter", "Employment Filter",
+                          choices = c("All", levels(stroke_clean$work_type)), selected = "All")
+          ),
+          box(width = 9, title = tagList(icon("chart-column"), "Distribution by Stroke Outcome"), status = "primary", solidHeader = TRUE,
+              plotly::plotlyOutput("pop_hist", height = "320px"))
+        ),
+        fluidRow(
+          box(width = 6, title = tagList(icon("table-cells"), "Correlation Heatmap (Numeric Predictors)"), status = "primary", solidHeader = TRUE,
+              plotly::plotlyOutput("corr_heatmap", height = "320px")),
+          box(width = 6, title = tagList(icon("list"), "Filtered Patient Records"), status = "primary", solidHeader = TRUE,
+              DT::dataTableOutput("pop_table"))
+        )
+      ),
+
+      ## ---- TAB 3: Model Performance -----------------------------------------
+      tabItem(
+        tabName = "performance",
+        fluidRow(box(width = 12, title = tagList(icon("scale-balanced"), "Model Comparison Metrics"), status = "primary", solidHeader = TRUE,
+                     DT::dataTableOutput("metrics_table"))),
+        fluidRow(
+          box(width = 6, title = tagList(icon("chart-line"), "ROC Curve Comparison"), status = "primary", solidHeader = TRUE,
+              plotly::plotlyOutput("roc_plot", height = "320px")),
+          box(width = 6, title = tagList(icon("bullseye"), "Calibration Curve"), status = "primary", solidHeader = TRUE,
+              plotly::plotlyOutput("calibration_plot", height = "320px"))
+        ),
+        fluidRow(
+          box(width = 6, title = tagList(icon("border-all"), "Confusion Matrix"), status = "primary", solidHeader = TRUE,
+              selectInput("cm_model", "Select Model", choices = names(model_list)),
+              plotly::plotlyOutput("cm_plot", height = "280px")),
+          box(width = 6, title = tagList(icon("flask-vial"), "AUC 95% CI & DeLong Test"), status = "primary", solidHeader = TRUE,
+              DT::dataTableOutput("auc_ci_table"),
+              verbatimTextOutput("delong_output"))
+        )
+      ),
+
+      ## ---- TAB 4: Statistical Insights --------------------------------------
+      tabItem(
+        tabName = "stats",
+        fluidRow(
+          box(width = 6, title = tagList(icon("square-root-variable"), "Chi-Square Tests (Categorical Predictors)"), status = "primary", solidHeader = TRUE,
+              DT::dataTableOutput("chisq_table")),
+          box(width = 6, title = tagList(icon("wave-square"), "T-Tests (Continuous Predictors)"), status = "primary", solidHeader = TRUE,
+              DT::dataTableOutput("ttest_table"))
+        ),
+        fluidRow(box(width = 12, title = tagList(icon("arrow-up-right-dots"), "Univariate Odds Ratios (95% CI)"), status = "primary", solidHeader = TRUE,
+                     DT::dataTableOutput("or_table"))),
+        fluidRow(
+          box(width = 6, title = tagList(icon("tree"), "Random Forest Variable Importance"), status = "primary", solidHeader = TRUE,
+              plotOutput("vip_rf_plot", height = "320px")),
+          box(width = 6, title = tagList(icon("bolt"), "XGBoost Variable Importance"), status = "primary", solidHeader = TRUE,
+              plotOutput("vip_xgb_plot", height = "320px"))
+        )
+      )
+    )
+  )
+)
+
+server <- function(input, output, session) {
+
+  reactive_vals <- reactiveValues(
+    stroke_prob = 0, normal_prob = 100, risk_category = "Low",
+    percentile = 0, age_z = 0, gluc_z = 0, bmi_z = 0
+  )
+
+  observeEvent(input$predict_btn, {
+    patient_payload <- data.frame(
+      gender = factor(input$gender, levels = levels(stroke_clean$gender)),
+      age = input$age,
+      hypertension = factor(input$hypertension, levels = levels(stroke_clean$hypertension)),
+      heart_disease = factor(input$heart_disease, levels = levels(stroke_clean$heart_disease)),
+      ever_married = factor(input$ever_married, levels = levels(stroke_clean$ever_married)),
+      work_type = factor(input$work_type, levels = levels(stroke_clean$work_type)),
+      Residence_type = factor(input$Residence_type, levels = levels(stroke_clean$Residence_type)),
+      avg_glucose_level = input$avg_glucose_level,
+      bmi = input$bmi,
+      smoking_status = factor(input$smoking_status, levels = levels(stroke_clean$smoking_status))
+    )
+
+    probs <- predict(final_stroke_model, new_data = patient_payload, type = "prob")
+    reactive_vals$stroke_prob    <- round(probs$.pred_1 * 100, 2)
+    reactive_vals$normal_prob    <- round(probs$.pred_0 * 100, 2)
+    reactive_vals$risk_category  <- classify_risk(probs$.pred_1)
+    reactive_vals$percentile     <- round(mean(preds_list[[best_model_name]]$.pred_1 <= probs$.pred_1) * 100, 1)
+    reactive_vals$age_z  <- round((input$age - pop_stats$age_mean) / pop_stats$age_sd, 2)
+    reactive_vals$gluc_z <- round((input$avg_glucose_level - pop_stats$gluc_mean) / pop_stats$gluc_sd, 2)
+    reactive_vals$bmi_z  <- round((input$bmi - pop_stats$bmi_mean) / pop_stats$bmi_sd, 2)
+  })
+
+  output$risk_badge <- renderUI({
+    cls <- switch(reactive_vals$risk_category,
+                   "Critical" = "tile-critical", "High" = "tile-high",
+                   "Moderate" = "tile-moderate", "Low" = "tile-low")
+    div(class = paste("metric-tile", cls),
+        div(class = "tile-label", "RISK CATEGORY"),
+        div(class = "tile-val", reactive_vals$risk_category))
+  })
+  output$stroke_text     <- renderUI({ paste0(reactive_vals$stroke_prob, "%") })
+  output$percentile_text <- renderUI({ paste0(reactive_vals$percentile, "th") })
+
+  output$zscore_table <- DT::renderDataTable({
+    DT::datatable(
+      tibble(Metric = c("Age", "Glucose", "BMI"),
+             Z_Score = c(reactive_vals$age_z, reactive_vals$gluc_z, reactive_vals$bmi_z)),
+      options = list(dom = "t", paging = FALSE), rownames = FALSE
+    )
+  })
+
+  output$radar_plot <- plotly::renderPlotly({
+    s_age  <- min(max(input$age / 100, 0.05), 1)
+    s_gluc <- min(max(input$avg_glucose_level / 250, 0.05), 1)
+    s_bmi  <- min(max(input$bmi / 60, 0.05), 1)
+    s_hyp  <- ifelse(input$hypertension == "1", 0.9, 0.15)
+    s_hrt  <- ifelse(input$heart_disease == "1", 0.9, 0.15)
+
+    vec_vals <- c(s_age, s_gluc, s_bmi, s_hyp, s_hrt)
+    axis_labels <- c("Age", "Glucose", "BMI", "Hypertension", "Cardiac")
+
+    plotly::plot_ly(
+      type = "scatterpolar", mode = "lines+markers", fill = "toself",
+      r = c(vec_vals, vec_vals[1]), theta = c(axis_labels, axis_labels[1]),
+      fillcolor = "rgba(99,102,241,0.28)",
+      line = list(color = "#22d3ee", width = 2),
+      marker = list(color = "#22d3ee", size = 7, line = list(color = "#0c1019", width = 1))
+    ) %>%
+      plotly::layout(
+        polar = list(
+          bgcolor = "rgba(0,0,0,0)",
+          radialaxis = list(visible = TRUE, range = c(0, 1), showticklabels = FALSE, gridcolor = "#1a2236"),
+          angularaxis = list(gridcolor = "#1a2236", color = "#aab4c9")
+        ),
+        showlegend = FALSE, paper_bgcolor = "rgba(0,0,0,0)", plot_bgcolor = "rgba(0,0,0,0)",
+        font = list(color = "#f4f7fc", family = "Inter, sans-serif"),
+        margin = list(t = 20, b = 20, l = 30, r = 30)
+      ) %>%
+      plotly::config(displayModeBar = FALSE)
+  })
+
+  ## ---- Population Explorer server logic ---------------------------------
+  filtered_pop <- reactive({
+    df <- stroke_clean
+    if (input$pop_gender_filter != "All") df <- df %>% filter(gender == input$pop_gender_filter)
+    if (input$pop_work_filter != "All") df <- df %>% filter(work_type == input$pop_work_filter)
+    df
+  })
+
+  output$pop_hist <- plotly::renderPlotly({
+    df <- filtered_pop()
+    p <- ggplot(df, aes(x = .data[[input$pop_var]], fill = stroke)) +
+      geom_histogram(alpha = 0.7, position = "identity", bins = 30) +
+      scale_fill_manual(values = c("1" = "#ef4444", "0" = "#10b981"), labels = c("Stroke", "No Stroke"))
+    p <- dark_ggplot_theme(p)
+    plotly::ggplotly(p) %>% plotly::layout(paper_bgcolor = "#0c1019", plot_bgcolor = "#0c1019",
+                                            font = list(color = "#f4f7fc"))
+  })
+
+  output$corr_heatmap <- plotly::renderPlotly({
+    cm <- stroke_clean %>%
+      mutate(stroke_num = ifelse(stroke == "1", 1, 0)) %>%
+      select(age, avg_glucose_level, bmi, stroke_num) %>%
+      cor(use = "pairwise.complete.obs")
+    cm_df <- as.data.frame(as.table(cm))
+    names(cm_df) <- c("Var1", "Var2", "Correlation")
+    p <- ggplot(cm_df, aes(x = Var1, y = Var2, fill = Correlation)) +
+      geom_tile() +
+      geom_text(aes(label = round(Correlation, 2)), color = "white") +
+      scale_fill_gradient2(low = "#ef4444", mid = "#0c1019", high = "#6366f1", midpoint = 0) +
+      labs(x = NULL, y = NULL)
+    p <- dark_ggplot_theme(p)
+    plotly::ggplotly(p) %>% plotly::layout(paper_bgcolor = "#0c1019", plot_bgcolor = "#0c1019")
+  })
+
+  output$pop_table <- DT::renderDataTable({
+    DT::datatable(
+      filtered_pop() %>%
+        select(gender, age, hypertension, heart_disease, avg_glucose_level, bmi, smoking_status, stroke),
+      options = list(pageLength = 5, scrollX = TRUE)
+    )
+  })
+
+  ## ---- Model Performance server logic ------------------------------------
+  output$metrics_table <- DT::renderDataTable({
+    DT::datatable(model_comparison %>% mutate(across(where(is.numeric), ~ round(.x, 4))),
+                  options = list(scrollX = TRUE, pageLength = 7))
+  })
+
+  output$roc_plot <- plotly::renderPlotly({
+    p <- ggplot(roc_curve_data, aes(x = 1 - specificity, y = sensitivity, color = Model)) +
+      geom_line(linewidth = 1) +
+      geom_abline(linetype = "dashed", color = "#4f5e71") +
+      labs(x = "1 - Specificity", y = "Sensitivity")
+    p <- dark_ggplot_theme(p)
+    plotly::ggplotly(p) %>% plotly::layout(paper_bgcolor = "#0c1019", plot_bgcolor = "#0c1019")
+  })
+
+  output$calibration_plot <- plotly::renderPlotly({
+    p <- ggplot(calibration_all, aes(x = mean_predicted, y = observed_rate, color = Model)) +
+      geom_line() + geom_point() +
+      geom_abline(linetype = "dashed", color = "#4f5e71") +
+      labs(x = "Mean Predicted Probability", y = "Observed Event Rate")
+    p <- dark_ggplot_theme(p)
+    plotly::ggplotly(p) %>% plotly::layout(paper_bgcolor = "#0c1019", plot_bgcolor = "#0c1019")
+  })
+
+  output$cm_plot <- plotly::renderPlotly({
+    cm_df <- as.data.frame(conf_mats[[input$cm_model]]$table)
+    p <- ggplot(cm_df, aes(x = Truth, y = Prediction, fill = Freq)) +
+      geom_tile() +
+      geom_text(aes(label = Freq), color = "white") +
+      scale_fill_gradient(low = "#0c1019", high = "#6366f1")
+    p <- dark_ggplot_theme(p)
+    plotly::ggplotly(p) %>% plotly::layout(paper_bgcolor = "#0c1019", plot_bgcolor = "#0c1019")
+  })
+
+  output$auc_ci_table <- DT::renderDataTable({
+    DT::datatable(auc_ci_table, options = list(dom = "t"))
+  })
+
+  output$delong_output <- renderPrint({
+    if (!is.null(delong_test)) print(delong_test) else cat("DeLong test unavailable for this session.")
+  })
+
+  ## ---- Statistical Insights server logic ---------------------------------
+  output$chisq_table <- DT::renderDataTable({ DT::datatable(chi_sq_results, options = list(dom = "t")) })
+  output$ttest_table <- DT::renderDataTable({ DT::datatable(t_test_results, options = list(dom = "t")) })
+  output$or_table <- DT::renderDataTable({
+    DT::datatable(univariate_or %>% mutate(across(where(is.numeric), ~ round(.x, 4))))
+  })
+
+  output$vip_rf_plot <- renderPlot({
+    if (!is.null(vi_rf)) {
+      p <- ggplot(vi_rf %>% slice_max(Importance, n = 10), aes(x = reorder(Variable, Importance), y = Importance)) +
+        geom_col(fill = "#6366f1") + coord_flip() + labs(x = NULL, y = "Importance")
+      dark_ggplot_theme(p)
+    } else {
+      ggplot() + annotate("text", x = 1, y = 1, label = "Importance unavailable", color = "#aab4c9") + theme_void()
+    }
+  }, bg = "transparent")
+
+  output$vip_xgb_plot <- renderPlot({
+    if (!is.null(vi_xgb)) {
+      p <- ggplot(vi_xgb %>% slice_max(Importance, n = 10), aes(x = reorder(Variable, Importance), y = Importance)) +
+        geom_col(fill = "#10b981") + coord_flip() + labs(x = NULL, y = "Importance")
+      dark_ggplot_theme(p)
+    } else {
+      ggplot() + annotate("text", x = 1, y = 1, label = "Importance unavailable", color = "#aab4c9") + theme_void()
+    }
+  }, bg = "transparent")
+}
+
+shinyApp(ui = ui, server = server)
+```
+
+---
+
+# Findings and Conclusions
+
+### Summary of Findings
+
+The class imbalance in this dataset is severe: roughly 4.9% of records recorded a stroke event
+versus 95.1% negative, which is why raw accuracy is a misleading metric here — a model predicting
+"no stroke" for everyone would still score ~95% accuracy. Evaluation therefore centered on
+**sensitivity**, **ROC AUC** (with 95% bootstrap confidence intervals), **balanced accuracy**, and
+the **Matthews correlation coefficient**, alongside a formal **DeLong test** to check whether the
+gap between the top two models is statistically significant rather than noise.
+
+Statistical inference on the raw predictors (chi-square tests with Cramér's V, Welch t-tests with
+Cohen's d, and univariate logistic-regression odds ratios) confirms that age, hypertension, heart
+disease, and average glucose level carry the strongest and most significant associations with
+stroke occurrence — consistent with clinical literature on cerebrovascular risk factors. Missing
+`bmi` values were imputed via K-nearest-neighbors rather than dropped, preserving sample size.
+
+Five tuned model architectures (logistic regression, elastic net, decision tree, random forest,
+and XGBoost) were cross-validated via 5-fold stratified resampling and hyperparameter grid search;
+two additional exploratory models (SVM, Naive Bayes) were benchmarked for reference. Variable
+importance from the tree-based models converges on the same core risk drivers identified in the
+statistical layer, which cross-validates the modeling results against classical inference.
+
+### Conclusion and Recommendations
+
+1. **Clinical framing:** The best-performing model is deployed behind a four-panel interactive
+   dashboard — a risk calculator, a population-level exploratory analytics view, a model
+   performance/diagnostics view, and a statistical inference view — so a user can move between an
+   individual prediction and the evidence base behind it.
+2. **Operational improvements:** Future iterations should apply SMOTE or class-weighted losses to
+   directly address the minority-class imbalance during training (rather than only evaluating with
+   imbalance-robust metrics), and could add SHAP-based local explanations for individual
+   predictions on top of the current global variable-importance view.
+3. **Scope limitation:** As stated throughout, this remains an educational project built on a
+   public dataset and is not a substitute for professional medical evaluation.
